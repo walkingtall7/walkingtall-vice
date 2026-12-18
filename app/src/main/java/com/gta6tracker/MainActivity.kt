@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -33,6 +34,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -54,7 +56,9 @@ import java.net.URL
 import java.net.URLEncoder
 import kotlin.math.roundToInt
 
+private const val TRACKER_GG_HOME_URL = "https://tracker.gg/gta6"
 private const val TRACKER_GG_MAP_URL = "https://tracker.gg/gta6/map?at=-7929_-2199_6.72"
+private const val DEFAULT_TRACKER_GG_TOTAL = 3684
 
 data class MapPin(
     val id: String,
@@ -124,6 +128,13 @@ class LocalTrackerStore(context: Context) {
     }
 
     fun getCachedPinsJson(): String? = prefs.getString("cached_pins_json", null)
+
+    fun getTrackerTotal(): Int =
+        prefs.getInt("tracker_gg_total", DEFAULT_TRACKER_GG_TOTAL).coerceAtLeast(1)
+
+    fun setTrackerTotal(total: Int) {
+        prefs.edit().putInt("tracker_gg_total", total.coerceAtLeast(1)).apply()
+    }
 }
 
 class XboxTokenStore(context: Context) {
@@ -342,6 +353,7 @@ fun TrackerApp() {
 
     var selectedTab by remember { mutableStateOf(0) }
     var pins by remember { mutableStateOf(defaultSeedPins()) }
+    var trackerTotal by remember { mutableStateOf(store.getTrackerTotal()) }
     var syncedIds by remember { mutableStateOf(store.getSyncedIds()) }
     var hiddenSyncedIds by remember { mutableStateOf(store.getHiddenSyncedIds()) }
     var manualIds by remember { mutableStateOf(store.getManualIds()) }
@@ -354,6 +366,8 @@ fun TrackerApp() {
     var availableSaves by remember { mutableStateOf<List<XboxSaveSlot>>(emptyList()) }
     var showSavePickerDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showTrackerTotalDialog by remember { mutableStateOf(false) }
+    var trackerTotalInput by remember { mutableStateOf(trackerTotal.toString()) }
 
     val activeSyncedIds = syncedIds - hiddenSyncedIds
     val completedIds = activeSyncedIds + manualIds
@@ -364,8 +378,30 @@ fun TrackerApp() {
         manualIds = store.getManualIds()
     }
 
+    suspend fun fetchTrackerTotalFromPage(): Int? = withContext(Dispatchers.IO) {
+        try {
+            val conn = (URL(TRACKER_GG_HOME_URL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Android) WalkingtallVice/1.0")
+            }
+            if (conn.responseCode == 200) {
+                val html = conn.inputStream.bufferedReader().use { it.readText() }
+                val match = Regex("""has\s+([0-9,]{3,6})\s+pins""", RegexOption.IGNORE_CASE).find(html)
+                val raw = match?.groupValues?.getOrNull(1)?.replace(",", "")?.toIntOrNull()
+                if (raw != null && raw > 0) return@withContext raw
+            }
+        } catch (_: Exception) { }
+        null
+    }
+
     suspend fun syncLiveDataset() {
         syncStatus = "Syncing map data..."
+        val fetchedTotal = fetchTrackerTotalFromPage()
+        if (fetchedTotal != null) {
+            store.setTrackerTotal(fetchedTotal)
+            trackerTotal = fetchedTotal
+        }
         withContext(Dispatchers.IO) {
             try {
                 val url = URL("https://gta6.gg/wp-json/gta6gg-map/v1/open/markers")
@@ -380,7 +416,7 @@ fun TrackerApp() {
                         store.saveCachedPins(body)
                         withContext(Dispatchers.Main) {
                             pins = parsed
-                            syncStatus = "Map synced (${parsed.size} markers)"
+                            syncStatus = "Map synced (${parsed.size} markers • target $trackerTotal)"
                         }
                         return@withContext
                     }
@@ -391,7 +427,7 @@ fun TrackerApp() {
             withContext(Dispatchers.Main) {
                 if (fallback.isNotEmpty()) {
                     pins = fallback
-                    syncStatus = "Offline (${fallback.size} cached)"
+                    syncStatus = "Offline (${fallback.size} cached • target $trackerTotal)"
                 } else {
                     syncStatus = store.getLastSaveLabel()
                 }
@@ -497,6 +533,14 @@ fun TrackerApp() {
                             onDismissRequest = { showOverflowMenu = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text("Set Tracker.gg Total ($trackerTotal)") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    trackerTotalInput = trackerTotal.toString()
+                                    showTrackerTotalDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Open Tracker.gg in Browser") },
                                 onClick = {
                                     showOverflowMenu = false
@@ -550,6 +594,7 @@ fun TrackerApp() {
             when (selectedTab) {
                 0 -> ChecklistScreen(
                     pins = pins,
+                    trackerTotal = trackerTotal,
                     syncedIds = activeSyncedIds,
                     manualIds = manualIds,
                     onToggleItem = { id, currentlyDone, isSynced ->
@@ -562,6 +607,44 @@ fun TrackerApp() {
                     onPinClick = { selectedPin = it }
                 )
                 2 -> TrackerWebViewScreen(TRACKER_GG_MAP_URL)
+            }
+
+            if (showTrackerTotalDialog) {
+                AlertDialog(
+                    onDismissRequest = { showTrackerTotalDialog = false },
+                    title = { Text("Tracker.gg Marker Total") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "100% progression uses this total (default $DEFAULT_TRACKER_GG_TOTAL from tracker.gg/gta6).",
+                                fontSize = 12.sp,
+                                color = Color(0xFF9AA3B2)
+                            )
+                            OutlinedTextField(
+                                value = trackerTotalInput,
+                                onValueChange = { trackerTotalInput = it.filter(Char::isDigit) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                label = { Text("Total markers") }
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            val parsed = trackerTotalInput.toIntOrNull()
+                            if (parsed != null && parsed > 0) {
+                                store.setTrackerTotal(parsed)
+                                trackerTotal = parsed
+                            }
+                            showTrackerTotalDialog = false
+                        }) {
+                            Text("Save")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showTrackerTotalDialog = false }) { Text("Cancel") }
+                    }
+                )
             }
 
             selectedPin?.let { pin ->
@@ -677,13 +760,15 @@ fun TrackerApp() {
 @Composable
 fun ChecklistScreen(
     pins: List<MapPin>,
+    trackerTotal: Int,
     syncedIds: Set<String>,
     manualIds: Set<String>,
     onToggleItem: (String, Boolean, Boolean) -> Unit
 ) {
     val completedIds = syncedIds + manualIds
     val doneCount = pins.count { completedIds.contains(it.id) }
-    val progress = if (pins.isEmpty()) 0f else doneCount.toFloat() / pins.size.toFloat()
+    val denominator = trackerTotal.coerceAtLeast(1)
+    val progress = (doneCount.toFloat() / denominator.toFloat()).coerceIn(0f, 1f)
 
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
         Card(
@@ -701,7 +786,7 @@ fun ChecklistScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "$doneCount / ${pins.size} completed (${(progress * 100).toInt()}%)",
+                    "$doneCount / $denominator Tracker.gg markers (${(progress * 100).toInt()}%)",
                     fontSize = 12.sp,
                     color = Color(0xFF9AA3B2)
                 )
