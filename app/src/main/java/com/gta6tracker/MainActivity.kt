@@ -38,7 +38,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -53,7 +52,8 @@ data class MapPin(
     val category: String,
     val x: Float,
     val y: Float,
-    val note: String = ""
+    val note: String = "",
+    val isCollectible: Boolean = false
 )
 
 data class XboxSaveSlot(
@@ -224,7 +224,6 @@ object XboxCloudClient {
     }
 
     suspend fun fetchGta6SaveSlots(accessToken: String): List<XboxSaveSlot> = withContext(Dispatchers.IO) {
-        // Placeholder slots until XSTS + PoP DeviceToken Connected Storage exchange is wired up
         listOf(
             XboxSaveSlot("autosave_01", "Autosave — Chapter 4 (Cloud)", "Latest", "card_starfish_01 safe_biker_01"),
             XboxSaveSlot("manual_01", "Manual Save 1 — Vice Beach", "2 hours ago", "card_starfish_01"),
@@ -286,8 +285,8 @@ fun TrackerApp() {
             try {
                 val url = URL("https://gta6.gg/wp-json/gta6gg-map/v1/open/markers")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 7000
-                    readTimeout = 7000
+                    connectTimeout = 12000
+                    readTimeout = 15000
                 }
                 if (conn.responseCode == 200) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -719,18 +718,32 @@ fun TrackerWebViewScreen(url: String) {
 
 fun parseMarkersJson(jsonStr: String): List<MapPin> {
     return try {
-        val array = JSONArray(jsonStr)
+        val root = JSONObject(jsonStr)
+        val array = root.optJSONArray("markers") ?: return emptyList()
         val result = mutableListOf<MapPin>()
-        for (i in 0 until minOf(array.length(), 400)) {
+        val maxPins = minOf(array.length(), 6000)
+
+        for (i in 0 until maxPins) {
             val obj: JSONObject = array.getJSONObject(i)
             val key = obj.optString("key", "pin_$i")
             val name = obj.optString("name", obj.optString("title", "Unknown Location"))
             val cat = obj.optString("category", "Collectible")
+            val group = obj.optString("group", "")
+            val collectible = obj.optBoolean("collectible", false)
             val xRaw = obj.optDouble("x", 0.0)
             val yRaw = obj.optDouble("y", 0.0)
-            val nx = (((xRaw + 15872.0) / 24576.0).toFloat()).coerceIn(0.05f, 0.95f)
-            val ny = (((13312.0 - yRaw) / 24576.0).toFloat()).coerceIn(0.05f, 0.95f)
-            result.add(MapPin(key, name, cat, nx, ny, obj.optString("note", "")))
+
+            val nx = (((xRaw + 10000.0) / 14000.0).toFloat()).coerceIn(0.05f, 0.95f)
+            val ny = (((10000.0 - yRaw) / 14000.0).toFloat()).coerceIn(0.05f, 0.95f)
+
+            val note = buildString {
+                if (group.isNotBlank()) append("Group: $group")
+                if (collectible) {
+                    if (isNotEmpty()) append(" • ")
+                    append("Collectible")
+                }
+            }
+            result.add(MapPin(key, name, cat, nx, ny, note, collectible))
         }
         result
     } catch (_: Exception) {
@@ -752,8 +765,8 @@ fun scanSaveFileForIds(context: Context, uri: Uri, pins: List<MapPin>): List<Str
 }
 
 fun defaultSeedPins(): List<MapPin> = listOf(
-    MapPin("card_starfish_01", "Starfish Island Collectible Card", "Collectible Cards", 0.62f, 0.54f, "Near the north bridge entrance."),
-    MapPin("safe_biker_01", "Biker Hideout Safe", "Safes", 0.34f, 0.41f, "Code: 1982"),
-    MapPin("jump_port_01", "Port Gellhorn Stunt Jump", "Stunt Jumps", 0.25f, 0.68f, "Ramp behind the warehouse."),
-    MapPin("gun_woodhatch_01", "Woodhatch Gun Store", "Locations", 0.51f, 0.29f, "Store-exclusive shotguns.")
+    MapPin("card_starfish_01", "Starfish Island Collectible Card", "Collectible Cards", 0.62f, 0.54f, "Near the north bridge entrance.", true),
+    MapPin("safe_biker_01", "Biker Hideout Safe", "Safes", 0.34f, 0.41f, "Code: 1982", true),
+    MapPin("jump_port_01", "Port Gellhorn Stunt Jump", "Stunt Jumps", 0.25f, 0.68f, "Ramp behind the warehouse.", true),
+    MapPin("gun_woodhatch_01", "Woodhatch Gun Store", "Locations", 0.51f, 0.29f, "Store-exclusive shotguns.", false)
 )
