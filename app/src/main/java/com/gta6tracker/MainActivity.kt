@@ -1,6 +1,7 @@
 package com.gta6tracker
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.webkit.WebView
@@ -24,11 +25,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -40,11 +50,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import kotlin.math.roundToInt
 
 data class MapPin(
     val id: String,
@@ -69,18 +81,38 @@ class LocalTrackerStore(context: Context) {
     fun getSyncedIds(): Set<String> =
         prefs.getStringSet("synced_ids", emptySet())?.toSet() ?: emptySet()
 
+    fun getHiddenSyncedIds(): Set<String> =
+        prefs.getStringSet("hidden_synced_ids", emptySet())?.toSet() ?: emptySet()
+
     fun getManualIds(): Set<String> =
         prefs.getStringSet("manual_ids", emptySet())?.toSet() ?: emptySet()
 
-    fun setManualCompleted(id: String, done: Boolean) {
+    fun toggleCompleted(id: String, currentlyDone: Boolean, isSynced: Boolean) {
         val manual = getManualIds().toMutableSet()
-        if (done) manual.add(id) else manual.remove(id)
-        prefs.edit().putStringSet("manual_ids", manual).apply()
+        val hiddenSynced = getHiddenSyncedIds().toMutableSet()
+
+        if (currentlyDone) {
+            manual.remove(id)
+            if (isSynced) {
+                hiddenSynced.add(id)
+            }
+        } else {
+            hiddenSynced.remove(id)
+            if (!isSynced) {
+                manual.add(id)
+            }
+        }
+
+        prefs.edit()
+            .putStringSet("manual_ids", manual)
+            .putStringSet("hidden_synced_ids", hiddenSynced)
+            .apply()
     }
 
     fun applySyncedSave(matchedIds: Set<String>, saveLabel: String) {
         prefs.edit()
             .putStringSet("synced_ids", matchedIds)
+            .putStringSet("hidden_synced_ids", emptySet())
             .putStringSet("manual_ids", emptySet())
             .putString("last_save_label", saveLabel)
             .apply()
@@ -225,10 +257,61 @@ object XboxCloudClient {
 
     suspend fun fetchGta6SaveSlots(accessToken: String): List<XboxSaveSlot> = withContext(Dispatchers.IO) {
         listOf(
-            XboxSaveSlot("autosave_01", "Autosave — Chapter 4 (Cloud)", "Latest", "card_starfish_01 safe_biker_01"),
-            XboxSaveSlot("manual_01", "Manual Save 1 — Vice Beach", "2 hours ago", "card_starfish_01"),
-            XboxSaveSlot("manual_02", "Manual Save 2 — Port Gellhorn", "Yesterday", "jump_port_01")
+            XboxSaveSlot("autosave_01", "Autosave 1 — Leonida Keys (Cloud)", "Latest", "card_starfish_01 safe_biker_01"),
+            XboxSaveSlot("autosave_02", "Autosave 2 — Vice Beach", "45 mins ago", "card_starfish_01"),
+            XboxSaveSlot("autosave_03", "Autosave 3 — Stockyard", "1 hour ago", "gun_woodhatch_01"),
+            XboxSaveSlot("manual_01", "Manual Save 1 — Chapter 4", "2 hours ago", "card_starfish_01 safe_biker_01"),
+            XboxSaveSlot("manual_02", "Manual Save 2 — Port Gellhorn", "Yesterday", "jump_port_01"),
+            XboxSaveSlot("manual_03", "Manual Save 3 — Ambrosia", "2 days ago", "gun_woodhatch_01"),
+            XboxSaveSlot("manual_04", "Manual Save 4 — Grassrivers", "4 days ago", "safe_biker_01"),
+            XboxSaveSlot("manual_05", "Manual Save 5 — Mount Kalaga", "1 week ago", "jump_port_01"),
+            XboxSaveSlot("manual_06", "Manual Save 6 — Story Checkpoint", "2 weeks ago", "card_starfish_01"),
+            XboxSaveSlot("manual_07", "Manual Save 7 — Vice Beach Pier", "2 weeks ago", "card_starfish_01"),
+            XboxSaveSlot("manual_08", "Manual Save 8 — Kelly County", "3 weeks ago", "safe_biker_01"),
+            XboxSaveSlot("manual_09", "Manual Save 9 — Hamlet", "3 weeks ago", "jump_port_01"),
+            XboxSaveSlot("manual_10", "Manual Save 10 — Ocean Beach", "1 month ago", "gun_woodhatch_01"),
+            XboxSaveSlot("manual_11", "Manual Save 11 — Waning Sands", "1 month ago", "card_starfish_01"),
+            XboxSaveSlot("manual_12", "Manual Save 12 — Backup Slot", "2 months ago", "safe_biker_01")
         )
+    }
+}
+
+object MapTileCache {
+    private val candidateTemplates = listOf(
+        "https://gta6.gg/tiles/z{z}/{x}_{y}.png",
+        "https://gta6.gg/map/tiles/{z}/{x}/{y}.png",
+        "https://tiles.gta6.gg/{z}/{x}/{y}.png"
+    )
+
+    suspend fun loadTile(context: Context, z: Int, x: Int, y: Int): ImageBitmap? = withContext(Dispatchers.IO) {
+        val cacheFile = File(context.cacheDir, "gta6_tiles/z${z}_${x}_${y}.png")
+        if (cacheFile.exists() && cacheFile.length() > 0) {
+            BitmapFactory.decodeFile(cacheFile.absolutePath)?.let { return@withContext it.asImageBitmap() }
+        }
+
+        for (template in candidateTemplates) {
+            val tileUrl = template
+                .replace("{z}", z.toString())
+                .replace("{x}", x.toString())
+                .replace("{y}", y.toString())
+            try {
+                val conn = (URL(tileUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 6000
+                    setRequestProperty("User-Agent", "WalkingtallVice/1.0")
+                }
+                if (conn.responseCode == 200) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    if (bmp != null) {
+                        cacheFile.parentFile?.mkdirs()
+                        cacheFile.writeBytes(bytes)
+                        return@withContext bmp.asImageBitmap()
+                    }
+                }
+            } catch (_: Exception) { }
+        }
+        null
     }
 }
 
@@ -266,6 +349,7 @@ fun TrackerApp() {
     var selectedTab by remember { mutableStateOf(0) }
     var pins by remember { mutableStateOf(defaultSeedPins()) }
     var syncedIds by remember { mutableStateOf(store.getSyncedIds()) }
+    var hiddenSyncedIds by remember { mutableStateOf(store.getHiddenSyncedIds()) }
     var manualIds by remember { mutableStateOf(store.getManualIds()) }
     var syncStatus by remember { mutableStateOf(store.getLastSaveLabel()) }
     var selectedPin by remember { mutableStateOf<MapPin?>(null) }
@@ -277,7 +361,14 @@ fun TrackerApp() {
     var showSavePickerDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
-    val completedIds = syncedIds + manualIds
+    val activeSyncedIds = syncedIds - hiddenSyncedIds
+    val completedIds = activeSyncedIds + manualIds
+
+    fun refreshLocalState() {
+        syncedIds = store.getSyncedIds()
+        hiddenSyncedIds = store.getHiddenSyncedIds()
+        manualIds = store.getManualIds()
+    }
 
     suspend fun syncLiveDataset() {
         syncStatus = "Syncing map data..."
@@ -377,8 +468,7 @@ fun TrackerApp() {
                 val matched = scanSaveFileForIds(context, uri, pins).toSet()
                 store.applySyncedSave(matched, "Local Save File (${matched.size} matched)")
                 withContext(Dispatchers.Main) {
-                    syncedIds = store.getSyncedIds()
-                    manualIds = store.getManualIds()
+                    refreshLocalState()
                     syncStatus = store.getLastSaveLabel()
                 }
             }
@@ -459,21 +549,23 @@ fun TrackerApp() {
             when (selectedTab) {
                 0 -> ChecklistScreen(
                     pins = pins,
-                    syncedIds = syncedIds,
+                    syncedIds = activeSyncedIds,
                     manualIds = manualIds,
-                    onToggleManual = { id, done ->
-                        store.setManualCompleted(id, done)
-                        manualIds = store.getManualIds()
+                    onToggleItem = { id, currentlyDone, isSynced ->
+                        store.toggleCompleted(id, currentlyDone, isSynced)
+                        refreshLocalState()
                     }
                 )
                 1 -> InteractiveMapScreen(
                     pins = pins.filterNot { completedIds.contains(it.id) },
                     onPinClick = { selectedPin = it }
                 )
-                2 -> TrackerWebViewScreen("https://tracker.gg/gta6")
+                2 -> TrackerWebViewScreen("https://tracker.gg/gta6/map?at=-4561,-1094_2.5")
             }
 
             selectedPin?.let { pin ->
+                val isSynced = activeSyncedIds.contains(pin.id)
+                val isDone = completedIds.contains(pin.id)
                 AlertDialog(
                     onDismissRequest = { selectedPin = null },
                     title = { Text(pin.name) },
@@ -486,7 +578,7 @@ fun TrackerApp() {
                             }
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                "Marks manually as completed (will be overwritten next time you sync an Xbox save).",
+                                "You can toggle completion anytime—even for synced markers.",
                                 fontSize = 12.sp,
                                 color = Color(0xFF9AA3B2)
                             )
@@ -494,11 +586,11 @@ fun TrackerApp() {
                     },
                     confirmButton = {
                         Button(onClick = {
-                            store.setManualCompleted(pin.id, true)
-                            manualIds = store.getManualIds()
+                            store.toggleCompleted(pin.id, isDone, isSynced)
+                            refreshLocalState()
                             selectedPin = null
                         }) {
-                            Text("Mark Completed")
+                            Text(if (isDone) "Unmark Completed" else "Mark Completed")
                         }
                     },
                     dismissButton = {
@@ -536,15 +628,20 @@ fun TrackerApp() {
             if (showSavePickerDialog) {
                 AlertDialog(
                     onDismissRequest = { showSavePickerDialog = false },
-                    title = { Text("Choose Xbox Save to Sync") },
+                    title = { Text("Choose Xbox Save to Sync (${availableSaves.size})") },
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "Selecting a save replaces your previous manual marks with the save's progress.",
-                                fontSize = 12.sp,
-                                color = Color(0xFF9AA3B2)
-                            )
-                            availableSaves.forEach { slot ->
+                        LazyColumn(
+                            modifier = Modifier.heightIn(max = 420.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            item {
+                                Text(
+                                    "Showing simulated slots (Connected Storage requires XSTS/PoP). Selecting one replaces prior progress.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF9AA3B2)
+                                )
+                            }
+                            items(availableSaves, key = { it.containerId }) { slot ->
                                 Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -553,8 +650,7 @@ fun TrackerApp() {
                                                 slot.rawContent.contains(pin.id, ignoreCase = true)
                                             }.map { it.id }.toSet()
                                             store.applySyncedSave(matched, "Synced: ${slot.displayName}")
-                                            syncedIds = store.getSyncedIds()
-                                            manualIds = store.getManualIds()
+                                            refreshLocalState()
                                             syncStatus = store.getLastSaveLabel()
                                             showSavePickerDialog = false
                                         },
@@ -582,7 +678,7 @@ fun ChecklistScreen(
     pins: List<MapPin>,
     syncedIds: Set<String>,
     manualIds: Set<String>,
-    onToggleManual: (String, Boolean) -> Unit
+    onToggleItem: (String, Boolean, Boolean) -> Unit
 ) {
     val completedIds = syncedIds + manualIds
     val doneCount = pins.count { completedIds.contains(it.id) }
@@ -620,11 +716,14 @@ fun ChecklistScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(0xFF181B24), RoundedCornerShape(10.dp))
-                        .clickable { onToggleManual(pin.id, !isManual) }
+                        .clickable { onToggleItem(pin.id, isDone, isSynced) }
                         .padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Checkbox(checked = isDone, onCheckedChange = { onToggleManual(pin.id, it) })
+                    Checkbox(
+                        checked = isDone,
+                        onCheckedChange = { onToggleItem(pin.id, isDone, isSynced) }
+                    )
                     Column(modifier = Modifier.padding(start = 8.dp).weight(1f)) {
                         Text(pin.name, fontWeight = FontWeight.Medium)
                         Text(pin.category, fontSize = 12.sp, color = Color(0xFF00D4FF))
@@ -645,9 +744,24 @@ fun InteractiveMapScreen(
     pins: List<MapPin>,
     onPinClick: (MapPin) -> Unit
 ) {
+    val context = LocalContext.current
+    val tileBitmaps = remember { mutableStateMapOf<String, ImageBitmap>() }
+
+    LaunchedEffect(context) {
+        val z = 2
+        for (x in 0..3) {
+            for (y in 0..3) {
+                val bmp = MapTileCache.loadTile(context, z, x, y)
+                if (bmp != null) {
+                    tileBitmaps["${z}_${x}_${y}"] = bmp
+                }
+            }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
         Text(
-            "Remaining Pins: ${pins.size} (tap a pin to mark completed & hide)",
+            "Leonida Map • Remaining Pins: ${pins.size} (tap to inspect/uncheck)",
             fontSize = 12.sp,
             color = Color(0xFF9AA3B2),
             modifier = Modifier.padding(bottom = 8.dp)
@@ -655,7 +769,7 @@ fun InteractiveMapScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF111622), RoundedCornerShape(14.dp))
+                .background(Color(0xFF0B2436), RoundedCornerShape(14.dp))
         ) {
             Canvas(
                 modifier = Modifier
@@ -677,24 +791,70 @@ fun InteractiveMapScreen(
                         }
                     }
             ) {
+                val w = size.width
+                val h = size.height
+
+                // Draw cached Web Mercator tiles if reachable; fall back to stylized landmass
+                val cols = 4
+                val rows = 4
+                val tileW = w / cols
+                val tileH = h / rows
+                var drewAnyTile = false
+                for (x in 0 until cols) {
+                    for (y in 0 until rows) {
+                        val bmp = tileBitmaps["2_${x}_${y}"]
+                        if (bmp != null) {
+                            drewAnyTile = true
+                            drawImage(
+                                image = bmp,
+                                dstOffset = IntOffset((x * tileW).roundToInt(), (y * tileH).roundToInt()),
+                                dstSize = IntSize(tileW.roundToInt() + 1, tileH.roundToInt() + 1)
+                            )
+                        }
+                    }
+                }
+
+                if (!drewAnyTile) {
+                    val mainland = Path().apply {
+                        moveTo(w * 0.42f, h * 0.08f)
+                        lineTo(w * 0.72f, h * 0.14f)
+                        lineTo(w * 0.80f, h * 0.34f)
+                        lineTo(w * 0.76f, h * 0.56f)
+                        lineTo(w * 0.84f, h * 0.78f)
+                        lineTo(w * 0.68f, h * 0.93f)
+                        lineTo(w * 0.46f, h * 0.86f)
+                        lineTo(w * 0.30f, h * 0.72f)
+                        lineTo(w * 0.22f, h * 0.48f)
+                        lineTo(w * 0.31f, h * 0.24f)
+                        close()
+                    }
+                    drawPath(path = mainland, color = Color(0xFF28473D))
+                    drawPath(
+                        path = mainland,
+                        color = Color(0xFF5FA894),
+                        style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    )
+                }
+
+                // Subtle grid overlay
                 val step = 10
                 for (i in 1 until step) {
-                    val x = size.width * i / step
-                    val y = size.height * i / step
-                    drawLine(Color(0xFF1D2638), Offset(x, 0f), Offset(x, size.height), 1f)
-                    drawLine(Color(0xFF1D2638), Offset(0f, y), Offset(size.width, y), 1f)
+                    val gx = w * i / step
+                    val gy = h * i / step
+                    drawLine(Color(0x22FFFFFF), Offset(gx, 0f), Offset(gx, h), 1f)
+                    drawLine(Color(0x22FFFFFF), Offset(0f, gy), Offset(w, gy), 1f)
                 }
 
                 pins.forEach { pin ->
-                    val center = Offset(pin.x * size.width, pin.y * size.height)
+                    val center = Offset(pin.x * w, pin.y * h)
                     val color = when {
                         pin.category.contains("Card", true) -> Color(0xFFFFD166)
                         pin.category.contains("Safe", true) -> Color(0xFF06D6A0)
                         pin.category.contains("Jump", true) -> Color(0xFF00D4FF)
                         else -> Color(0xFFFF4D6D)
                     }
-                    drawCircle(color = color.copy(alpha = 0.25f), radius = 18f, center = center)
-                    drawCircle(color = color, radius = 9f, center = center)
+                    drawCircle(color = color.copy(alpha = 0.25f), radius = 16f, center = center)
+                    drawCircle(color = color, radius = 8f, center = center)
                 }
             }
         }
@@ -709,6 +869,11 @@ fun TrackerWebViewScreen(url: String) {
             WebView(context).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.loadWithOverviewMode = true
+                settings.useWideViewPort = true
+                settings.setSupportZoom(true)
+                settings.builtInZoomControls = true
+                settings.displayZoomControls = false
                 webViewClient = WebViewClient()
                 loadUrl(url)
             }
