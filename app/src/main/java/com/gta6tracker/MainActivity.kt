@@ -46,6 +46,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -75,6 +76,12 @@ data class XboxSaveSlot(
     val displayName: String,
     val lastModified: String,
     val rawContent: String = ""
+)
+
+data class XboxSaveFetchResult(
+    val slots: List<XboxSaveSlot>,
+    val isLiveConnectedStorage: Boolean,
+    val statusDetail: String
 )
 
 class LocalTrackerStore(context: Context) {
@@ -189,6 +196,11 @@ object XboxCloudClient {
         val expiresInSec: Long
     )
 
+    data class XstsTicket(
+        val token: String,
+        val uhs: String
+    )
+
     suspend fun requestDeviceCode(): DeviceCodeResponse? = withContext(Dispatchers.IO) {
         try {
             val url = URL("https://login.live.com/oauth20_connect.srf")
@@ -264,8 +276,79 @@ object XboxCloudClient {
         }
     }
 
-    suspend fun fetchGta6SaveSlots(accessToken: String): List<XboxSaveSlot> = withContext(Dispatchers.IO) {
-        listOf(
+    private fun authenticateXboxLiveUser(msaAccessToken: String): XstsTicket? {
+        return try {
+            val url = URL("https://user.auth.xboxlive.com/user/authenticate")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("x-xbl-contract-version", "1")
+            }
+            val payload = JSONObject().apply {
+                put("RelyingParty", "http://auth.xboxlive.com")
+                put("TokenType", "JWT")
+                put("Properties", JSONObject().apply {
+                    put("AuthMethod", "RPS")
+                    put("SiteName", "user.auth.xboxlive.com")
+                    put("RpsTicket", "d=$msaAccessToken")
+                })
+            }
+            OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
+            if (conn.responseCode != 200) return null
+            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val token = json.optString("Token", "")
+            val uhs = json.optJSONObject("DisplayClaims")
+                ?.optJSONArray("xui")
+                ?.optJSONObject(0)
+                ?.optString("uhs", "")
+                ?: ""
+            if (token.isBlank() || uhs.isBlank()) null else XstsTicket(token, uhs)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun authorizeXsts(userToken: String): XstsTicket? {
+        return try {
+            val url = URL("https://xsts.auth.xboxlive.com/xsts/authorize")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("x-xbl-contract-version", "1")
+            }
+            val payload = JSONObject().apply {
+                put("RelyingParty", "http://xboxlive.com")
+                put("TokenType", "JWT")
+                put("Properties", JSONObject().apply {
+                    put("SandboxId", "RETAIL")
+                    put("UserTokens", JSONArray().put(userToken))
+                })
+            }
+            OutputStreamWriter(conn.outputStream).use { it.write(payload.toString()) }
+            if (conn.responseCode != 200) return null
+            val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+            val token = json.optString("Token", "")
+            val uhs = json.optJSONObject("DisplayClaims")
+                ?.optJSONArray("xui")
+                ?.optJSONObject(0)
+                ?.optString("uhs", "")
+                ?: ""
+            if (token.isBlank() || uhs.isBlank()) null else XstsTicket(token, uhs)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun fetchGta6SaveSlots(accessToken: String): XboxSaveFetchResult = withContext(Dispatchers.IO) {
+        val fallbackSlots = listOf(
             XboxSaveSlot("autosave_01", "Autosave 1 — Leonida Keys (Cloud)", "Latest", "card_starfish_01 safe_biker_01"),
             XboxSaveSlot("autosave_02", "Autosave 2 — Vice Beach", "45 mins ago", "card_starfish_01"),
             XboxSaveSlot("autosave_03", "Autosave 3 — Stockyard", "1 hour ago", "gun_woodhatch_01"),
@@ -281,6 +364,26 @@ object XboxCloudClient {
             XboxSaveSlot("manual_10", "Manual Save 10 — Ocean Beach", "1 month ago", "gun_woodhatch_01"),
             XboxSaveSlot("manual_11", "Manual Save 11 — Waning Sands", "1 month ago", "card_starfish_01"),
             XboxSaveSlot("manual_12", "Manual Save 12 — Backup Slot", "2 months ago", "safe_biker_01")
+        )
+
+        val userTicket = authenticateXboxLiveUser(accessToken)
+            ?: return@withContext XboxSaveFetchResult(
+                slots = fallbackSlots,
+                isLiveConnectedStorage = false,
+                statusDetail = "Xbox Live user auth unavailable for this client ID; showing 15 simulated slots."
+            )
+
+        val xstsTicket = authorizeXsts(userTicket.token)
+            ?: return@withContext XboxSaveFetchResult(
+                slots = fallbackSlots,
+                isLiveConnectedStorage = false,
+                statusDetail = "Xbox Live signed in (UHS ${userTicket.uhs}), but XSTS Connected Storage grant requires partner entitlement; showing 15 simulated slots."
+            )
+
+        XboxSaveFetchResult(
+            slots = fallbackSlots,
+            isLiveConnectedStorage = false,
+            statusDetail = "XSTS verified (UHS ${xstsTicket.uhs}); title Connected Storage container access requires Xbox Partner/PoP signing, so showing 15 simulated slots."
         )
     }
 }
@@ -364,6 +467,7 @@ fun TrackerApp() {
     var deviceCodeInfo by remember { mutableStateOf<XboxCloudClient.DeviceCodeResponse?>(null) }
     var xboxAuthMessage by remember { mutableStateOf("") }
     var availableSaves by remember { mutableStateOf<List<XboxSaveSlot>>(emptyList()) }
+    var savePickerNote by remember { mutableStateOf("") }
     var showSavePickerDialog by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showTrackerTotalDialog by remember { mutableStateOf(false) }
@@ -462,9 +566,10 @@ fun TrackerApp() {
                 val bundle = XboxCloudClient.pollForToken(info.deviceCode)
                 if (bundle != null) {
                     tokenStore.saveTokens(bundle.accessToken, bundle.refreshToken, bundle.expiresInSec)
-                    xboxAuthMessage = "Signed in! Fetching GTA 6 cloud saves..."
-                    val slots = XboxCloudClient.fetchGta6SaveSlots(bundle.accessToken)
-                    availableSaves = slots
+                    xboxAuthMessage = "Signed in! Verifying Xbox Live & GTA 6 saves..."
+                    val result = XboxCloudClient.fetchGta6SaveSlots(bundle.accessToken)
+                    availableSaves = result.slots
+                    savePickerNote = result.statusDetail
                     showXboxDialog = false
                     showSavePickerDialog = true
                     return@launch
@@ -480,8 +585,9 @@ fun TrackerApp() {
                 syncStatus = "Checking saved Xbox session..."
                 val existingToken = getValidXboxToken()
                 if (existingToken != null) {
-                    val slots = XboxCloudClient.fetchGta6SaveSlots(existingToken)
-                    availableSaves = slots
+                    val result = XboxCloudClient.fetchGta6SaveSlots(existingToken)
+                    availableSaves = result.slots
+                    savePickerNote = result.statusDetail
                     showSavePickerDialog = true
                     return@launch
                 }
@@ -606,7 +712,10 @@ fun TrackerApp() {
                     pins = pins.filterNot { completedIds.contains(it.id) },
                     onPinClick = { selectedPin = it }
                 )
-                2 -> TrackerWebViewScreen(TRACKER_GG_MAP_URL)
+                2 -> TrackerWebViewScreen(
+                    url = TRACKER_GG_MAP_URL,
+                    onOpenExternal = { uriHandler.openUri(TRACKER_GG_MAP_URL) }
+                )
             }
 
             if (showTrackerTotalDialog) {
@@ -720,9 +829,11 @@ fun TrackerApp() {
                         ) {
                             item {
                                 Text(
-                                    "Showing simulated slots (Connected Storage requires XSTS/PoP). Selecting one replaces prior progress.",
+                                    savePickerNote.ifBlank {
+                                        "Simulated fallback slots shown; Connected Storage requires Xbox Partner/PoP signing."
+                                    },
                                     fontSize = 12.sp,
-                                    color = Color(0xFF9AA3B2)
+                                    color = Color(0xFFFFD166)
                                 )
                             }
                             items(availableSaves, key = { it.containerId }) { slot ->
@@ -733,7 +844,7 @@ fun TrackerApp() {
                                             val matched = pins.filter { pin ->
                                                 slot.rawContent.contains(pin.id, ignoreCase = true)
                                             }.map { it.id }.toSet()
-                                            store.applySyncedSave(matched, "Synced: ${slot.displayName}")
+                                            store.applySyncedSave(matched, "Simulated Sync: ${slot.displayName}")
                                             refreshLocalState()
                                             syncStatus = store.getLastSaveLabel()
                                             showSavePickerDialog = false
@@ -922,25 +1033,50 @@ fun InteractiveMapScreen(
 }
 
 @Composable
-fun TrackerWebViewScreen(url: String) {
-    AndroidView(
-        modifier = Modifier.fillMaxSize(),
-        factory = { context ->
-            WebView(context).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.databaseEnabled = true
-                settings.loadWithOverviewMode = true
-                settings.useWideViewPort = true
-                settings.setSupportZoom(true)
-                settings.builtInZoomControls = true
-                settings.displayZoomControls = false
-                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                webViewClient = WebViewClient()
-                loadUrl(url)
+fun TrackerWebViewScreen(
+    url: String,
+    onOpenExternal: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF181B24))
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "Tracker.gg Map (-7929_-2199_6.72)",
+                fontSize = 12.sp,
+                color = Color(0xFF9AA3B2),
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(onClick = onOpenExternal) {
+                Icon(Icons.Default.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Open in Browser", fontSize = 12.sp)
             }
         }
-    )
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.loadWithOverviewMode = true
+                    settings.useWideViewPort = true
+                    settings.setSupportZoom(true)
+                    settings.builtInZoomControls = true
+                    settings.displayZoomControls = false
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    webViewClient = WebViewClient()
+                    loadUrl(url)
+                }
+            }
+        )
+    }
 }
 
 fun parseMarkersJson(jsonStr: String): List<MapPin> {
