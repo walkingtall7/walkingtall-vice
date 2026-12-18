@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
@@ -25,14 +26,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
@@ -57,6 +53,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import kotlin.math.roundToInt
+
+private const val TRACKER_GG_MAP_URL = "https://tracker.gg/gta6/map?at=-7929_-2199_6.72"
 
 data class MapPin(
     val id: String,
@@ -277,11 +275,7 @@ object XboxCloudClient {
 }
 
 object MapTileCache {
-    private val candidateTemplates = listOf(
-        "https://gta6.gg/tiles/z{z}/{x}_{y}.png",
-        "https://gta6.gg/map/tiles/{z}/{x}/{y}.png",
-        "https://tiles.gta6.gg/{z}/{x}/{y}.png"
-    )
+    private val candidateTemplates: List<String> = emptyList()
 
     suspend fun loadTile(context: Context, z: Int, x: Int, y: Int): ImageBitmap? = withContext(Dispatchers.IO) {
         val cacheFile = File(context.cacheDir, "gta6_tiles/z${z}_${x}_${y}.png")
@@ -503,6 +497,13 @@ fun TrackerApp() {
                             onDismissRequest = { showOverflowMenu = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text("Open Tracker.gg in Browser") },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    uriHandler.openUri(TRACKER_GG_MAP_URL)
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Re-login Xbox Account") },
                                 onClick = {
                                     showOverflowMenu = false
@@ -560,7 +561,7 @@ fun TrackerApp() {
                     pins = pins.filterNot { completedIds.contains(it.id) },
                     onPinClick = { selectedPin = it }
                 )
-                2 -> TrackerWebViewScreen("https://tracker.gg/gta6/map?at=-4561,-1094_2.5")
+                2 -> TrackerWebViewScreen(TRACKER_GG_MAP_URL)
             }
 
             selectedPin?.let { pin ->
@@ -794,17 +795,14 @@ fun InteractiveMapScreen(
                 val w = size.width
                 val h = size.height
 
-                // Draw cached Web Mercator tiles if reachable; fall back to stylized landmass
                 val cols = 4
                 val rows = 4
                 val tileW = w / cols
                 val tileH = h / rows
-                var drewAnyTile = false
                 for (x in 0 until cols) {
                     for (y in 0 until rows) {
                         val bmp = tileBitmaps["2_${x}_${y}"]
                         if (bmp != null) {
-                            drewAnyTile = true
                             drawImage(
                                 image = bmp,
                                 dstOffset = IntOffset((x * tileW).roundToInt(), (y * tileH).roundToInt()),
@@ -814,29 +812,6 @@ fun InteractiveMapScreen(
                     }
                 }
 
-                if (!drewAnyTile) {
-                    val mainland = Path().apply {
-                        moveTo(w * 0.42f, h * 0.08f)
-                        lineTo(w * 0.72f, h * 0.14f)
-                        lineTo(w * 0.80f, h * 0.34f)
-                        lineTo(w * 0.76f, h * 0.56f)
-                        lineTo(w * 0.84f, h * 0.78f)
-                        lineTo(w * 0.68f, h * 0.93f)
-                        lineTo(w * 0.46f, h * 0.86f)
-                        lineTo(w * 0.30f, h * 0.72f)
-                        lineTo(w * 0.22f, h * 0.48f)
-                        lineTo(w * 0.31f, h * 0.24f)
-                        close()
-                    }
-                    drawPath(path = mainland, color = Color(0xFF28473D))
-                    drawPath(
-                        path = mainland,
-                        color = Color(0xFF5FA894),
-                        style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                    )
-                }
-
-                // Subtle grid overlay
                 val step = 10
                 for (i in 1 until step) {
                     val gx = w * i / step
@@ -853,8 +828,8 @@ fun InteractiveMapScreen(
                         pin.category.contains("Jump", true) -> Color(0xFF00D4FF)
                         else -> Color(0xFFFF4D6D)
                     }
-                    drawCircle(color = color.copy(alpha = 0.25f), radius = 16f, center = center)
-                    drawCircle(color = color, radius = 8f, center = center)
+                    drawCircle(color = color.copy(alpha = 0.14f), radius = 14f, center = center)
+                    drawCircle(color = color, radius = 7f, center = center)
                 }
             }
         }
@@ -869,11 +844,13 @@ fun TrackerWebViewScreen(url: String) {
             WebView(context).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.databaseEnabled = true
                 settings.loadWithOverviewMode = true
                 settings.useWideViewPort = true
                 settings.setSupportZoom(true)
                 settings.builtInZoomControls = true
                 settings.displayZoomControls = false
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 webViewClient = WebViewClient()
                 loadUrl(url)
             }
